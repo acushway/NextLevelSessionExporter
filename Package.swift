@@ -31,11 +31,11 @@ let package = Package(
       .iOS(.v10)
     ],
     products: [
-      .library(name: "NextLevelSessionExporter", targets: ["SessionExporter"])
+      .library(name: "NextLevelSessionExporter", targets: ["NextLevelSessionExporter"])
     ],
     targets: [
       .target(
-          name: "SessionExporter",
+          name: "NextLevelSessionExporter",
           path: "Sources"
       )
     ],
