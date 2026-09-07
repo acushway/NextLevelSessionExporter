@@ -86,6 +86,10 @@ open class NextLevelSessionExporter: NSObject {
     
     /// Video output configuration dictionary, using keys defined in `<AVFoundation/AVVideoSettings.h>`
     public var videoOutputConfiguration: [String : Any]?
+
+    /// Video timestamp precision. Zero retains AVAssetWriterInput's default.
+    /// Set before export to preserve fractional and high-frame-rate timing.
+    public var videoMediaTimeScale: CMTimeScale = 0
     
     /// Audio output configuration dictionary, using keys defined in `<AVFoundation/AVAudioSettings.h>`
     public var audioOutputConfiguration: [String : Any]?
@@ -356,6 +360,7 @@ extension NextLevelSessionExporter {
         // video input
         if self._writer?.canApply(outputSettings: self.videoOutputConfiguration, forMediaType: AVMediaType.video) == true {
             self._videoInput = AVAssetWriterInput(mediaType: AVMediaType.video, outputSettings: self.videoOutputConfiguration)
+            self._videoInput?.mediaTimeScale = self.videoMediaTimeScale
             self._videoInput?.expectsMediaDataInRealTime = self.expectsMediaDataInRealTime
         } else {
             print("Unsupported output configuration")
