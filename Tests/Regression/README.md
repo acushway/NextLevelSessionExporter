@@ -21,3 +21,36 @@ Neither setting changes the default behavior for existing callers.
 These are small generated clips and a pass-through compositor. They do not
 replace on-device testing of real camera codecs, long videos, memory pressure,
 Metal/Vision processing, visual quality, or Photos saving.
+
+## Failure and cancellation regression coverage
+
+Run only these cases with `EXPORTER_TESTS=lifecycle bash Tests/Regression/run.sh`,
+or omit the variable to run both timing and lifecycle checks.
+
+- A compositor deliberately fails after 0.1 seconds. Before this fix the
+  exporter returned `cancelled`; after it, the original NSError domain and code
+  (`ExporterRegressionCompositor`, `7777`) survive into the completion result.
+- Deliberate and repeated cancellation remain cancellation, with one callback.
+- Missing asset, missing destination, invalid settings, an existing destination
+  file and an invalid destination directory all finish with a failure.
+- Completion runs on the main thread exactly once for each case.
+- Partial output files are removed; a pre-existing destination is untouched.
+- A fresh exporter succeeds after the failure/cancellation cases.
+
+These tests exercise writer setup/start failures, not a disk becoming full
+mid-export. They also do not establish safe concurrent reuse of a single
+exporter instance; applications should use a new instance for each export.
+
+The failure-reporting change is separate from the opt-in timestamp precision
+commit. Consumers can pin the timing commit without adopting lifecycle changes.
+
+## Latest local validation
+
+On 2026-09-07 with Xcode 26.6, all 30 cases passed: 22 timing/content cases and
+eight lifecycle cases. Exports also compare sampled decoded frame colors, with
+tolerance for lossy H.264 compression. The variable-speed case contains five
+segments at 0.25x, 0.5x, 1x, 2x and 4x. Audio track duration and frame timing are
+checked across that composition.
+
+GitHub Actions runs the suite on pushes and pull requests. A green local run
+does not imply the hosted run or physical-device checks have passed.

@@ -145,6 +145,7 @@ open class NextLevelSessionExporter: NSObject {
     fileprivate var _renderHandler: RenderHandler?
     fileprivate var _completionHandler: CompletionHandler?
     
+    fileprivate var _outputFileExistedBeforeExport = false
     fileprivate var _duration: TimeInterval = 0
     fileprivate var _lastSamplePresentationTime: CMTime = .invalid
     
@@ -195,13 +196,16 @@ extension NextLevelSessionExporter {
     public func export(renderHandler: RenderHandler? = nil,
                        progressHandler: ProgressHandler? = nil,
                        completionHandler: CompletionHandler? = nil) {
+        self._progressHandler = progressHandler
+        self._renderHandler = renderHandler
+        self._completionHandler = completionHandler
+        self._outputFileExistedBeforeExport = self.outputURL.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
+
         guard let asset = self.asset,
               let outputURL = self.outputURL,
               let outputFileType = self.outputFileType else {
             print("NextLevelSessionExporter, an asset and output URL are required for encoding")
-            DispatchQueue.main.async {
-                self._completionHandler?(.failure(NextLevelSessionExporterError.setupFailure))
-            }
+            self.failSetup(with: NextLevelSessionExporterError.setupFailure)
             return
         }
         
@@ -221,31 +225,24 @@ extension NextLevelSessionExporter {
             self._reader = try AVAssetReader(asset: asset)
         } catch {
             print("NextLevelSessionExporter, could not setup a reader for the provided asset \(asset)")
-            DispatchQueue.main.async {
-                self._completionHandler?(.failure(NextLevelSessionExporterError.setupFailure))
-            }
+            self.failSetup(with: error)
+            return
         }
         
         do {
             self._writer = try AVAssetWriter(outputURL: outputURL, fileType: outputFileType)
         } catch {
             print("NextLevelSessionExporter, could not setup a reader for the provided asset \(asset)")
-            DispatchQueue.main.async {
-                self._completionHandler?(.failure(NextLevelSessionExporterError.setupFailure))
-            }
+            self.failSetup(with: error)
+            return
         }
 
         // if a video configuration exists, validate it (otherwise, proceed as audio)
         if let _ = self.videoOutputConfiguration, self.validateVideoOutputConfiguration() == false {
             print("NextLevelSessionExporter, could not setup with the specified video output configuration")
-            DispatchQueue.main.async {
-                self._completionHandler?(.failure(NextLevelSessionExporterError.setupFailure))
-            }
+            self.failSetup(with: NextLevelSessionExporterError.setupFailure)
+            return
         }
-        
-        self._progressHandler = progressHandler
-        self._renderHandler = renderHandler
-        self._completionHandler = completionHandler
         
         self._reader?.timeRange = self.timeRange
         self._writer?.shouldOptimizeForNetworkUse = self.optimizeForNetworkUse
@@ -275,9 +272,23 @@ extension NextLevelSessionExporter {
         
         // export
         
-        self._writer?.startWriting()
-        self._reader?.startReading()
-        self._writer?.startSession(atSourceTime: self.timeRange.start)
+        guard let writer = self._writer, let reader = self._reader,
+              !writer.inputs.isEmpty, !reader.outputs.isEmpty,
+              asset.tracks(withMediaType: .video).isEmpty || self._videoInput != nil else {
+            self.failSetup(with: NextLevelSessionExporterError.setupFailure)
+            return
+        }
+        guard writer.startWriting() else {
+            self.failSetup(with: writer.error ?? NextLevelSessionExporterError.writingFailure)
+            return
+        }
+        guard reader.startReading() else {
+            let error = reader.error ?? NextLevelSessionExporterError.readingFailure
+            writer.cancelWriting()
+            self.failSetup(with: error)
+            return
+        }
+        writer.startSession(atSourceTime: self.timeRange.start)
         
         let dispatchGroup = DispatchGroup()
     
@@ -586,68 +597,51 @@ extension NextLevelSessionExporter {
         }
     }
     
-    // always called on the main thread
     internal func complete() {
-        if self._reader?.status == .cancelled || self._writer?.status == .cancelled {
-            guard let outputURL = self.outputURL else {
-                self._completionHandler?(.failure(NextLevelSessionExporterError.cancelled))
-                return
-            }
-            if FileManager.default.fileExists(atPath: outputURL.absoluteString) {
-                try? FileManager.default.removeItem(at: outputURL)
-            }
-            self._completionHandler?(.failure(NextLevelSessionExporterError.cancelled))
+        // AVAssetWriter's finishWriting callback is not guaranteed to be main.
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { self.complete() }
             return
-        }
-        
-        guard let reader = self._reader else {
-            self._completionHandler?(.failure(NextLevelSessionExporterError.setupFailure))
-            self._completionHandler = nil
-            return
-        }
-        
-        guard let writer = self._writer else {
-            self._completionHandler?(.failure(NextLevelSessionExporterError.setupFailure))
-            self._completionHandler = nil
-            return
-        }
-        
-        switch reader.status {
-        case .failed:
-            guard let outputURL = self.outputURL else {
-                self._completionHandler?(.failure(reader.error ?? NextLevelSessionExporterError.readingFailure))
-                return
-            }
-            if FileManager.default.fileExists(atPath: outputURL.absoluteString) {
-                try? FileManager.default.removeItem(at: outputURL)
-            }
-            self._completionHandler?(.failure(reader.error ?? NextLevelSessionExporterError.readingFailure))
-            return
-        default:
-            // do nothing
-            break
-        }
-        
-        switch writer.status {
-        case .failed:
-            guard let outputURL = self.outputURL else {
-                self._completionHandler?(.failure(writer.error ?? NextLevelSessionExporterError.writingFailure))
-                return
-            }
-            if FileManager.default.fileExists(atPath: outputURL.absoluteString) {
-                try? FileManager.default.removeItem(at: outputURL)
-            }
-            self._completionHandler?(.failure(writer.error ?? NextLevelSessionExporterError.writingFailure))
-            return
-        default:
-            // do nothing
-            break
         }
 
-        self._completionHandler?(.success(self.status))
-        self._completionHandler = nil
+        // A failure can cancel the other participant as cleanup. Preserve the
+        // original failure before considering either participant's cancellation.
+        if let reader = self._reader, reader.status == .failed {
+            self.complete(with: .failure(reader.error ?? NextLevelSessionExporterError.readingFailure))
+        } else if let writer = self._writer, writer.status == .failed {
+            self.complete(with: .failure(writer.error ?? NextLevelSessionExporterError.writingFailure))
+        } else if self._reader?.status == .cancelled || self._writer?.status == .cancelled {
+            self.complete(with: .failure(NextLevelSessionExporterError.cancelled))
+        } else if self._reader == nil || self._writer == nil {
+            self.complete(with: .failure(NextLevelSessionExporterError.setupFailure))
+        } else {
+            self.complete(with: .success(self.status))
+        }
     }
-    
+
+    private func failSetup(with error: Error) {
+        DispatchQueue.main.async { self.complete(with: .failure(error)) }
+    }
+
+    private func complete(with result: Swift.Result<AVAssetExportSession.Status, Error>) {
+        guard Thread.isMainThread else {
+            DispatchQueue.main.async { self.complete(with: result) }
+            return
+        }
+        // finish(), cancellation and writer completion can all converge here.
+        // Consume the handler before calling client code, for exactly one result.
+        guard let completionHandler = self._completionHandler else { return }
+        self._completionHandler = nil
+
+        if case .failure = result, self._writer != nil, !self._outputFileExistedBeforeExport, let outputURL = self.outputURL {
+            // Setup/startWriting failures must not delete a pre-existing file.
+            if FileManager.default.fileExists(atPath: outputURL.path) {
+                try? FileManager.default.removeItem(at: outputURL)
+            }
+        }
+        completionHandler(result)
+    }
+
     // subclass and add more checks, if needed
     open func validateVideoOutputConfiguration() -> Bool {
         guard let videoOutputConfiguration = self.videoOutputConfiguration else {

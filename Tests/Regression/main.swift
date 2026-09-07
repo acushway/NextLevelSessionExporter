@@ -31,6 +31,7 @@ final class TimingInstruction: NSObject, AVVideoCompositionInstructionProtocol {
 final class TimingCompositor: NSObject, AVVideoCompositing {
     static let lock = NSLock()
     static var requestedTimes: [CMTime] = []
+    static var failAt: CMTime?
     let sourcePixelBufferAttributes: [String: Any]? = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
     let requiredPixelBufferAttributesForRenderContext: [String: Any] = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
 
@@ -39,7 +40,12 @@ final class TimingCompositor: NSObject, AVVideoCompositing {
     func startRequest(_ request: AVAsynchronousVideoCompositionRequest) {
         Self.lock.lock()
         Self.requestedTimes.append(request.compositionTime)
+        let shouldFail = Self.failAt.map { request.compositionTime >= $0 } ?? false
         Self.lock.unlock()
+        if shouldFail {
+            request.finish(with: NSError(domain: "ExporterRegressionCompositor", code: 7777, userInfo: [NSLocalizedDescriptionKey: "Intentional compositor failure"]))
+            return
+        }
         let instruction = request.videoCompositionInstruction as! TimingInstruction
         if let frame = request.sourceFrame(byTrackID: instruction.trackID) {
             request.finish(withComposedVideoFrame: frame)
@@ -148,6 +154,41 @@ func sampleTimes(_ asset: AVAsset) throws -> [CMTime] {
     return times
 }
 
+func frameColors(_ asset: AVAsset) throws -> [[Double]] {
+    let reader = try AVAssetReader(asset: asset)
+    let output = AVAssetReaderTrackOutput(track: asset.tracks(withMediaType: .video)[0], outputSettings: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
+    reader.add(output)
+    try require(reader.startReading(), "Start frame-content reader")
+    var colors: [[Double]] = []
+    while let sample = output.copyNextSampleBuffer(), let buffer = CMSampleBufferGetImageBuffer(sample) {
+        CVPixelBufferLockBaseAddress(buffer, .readOnly)
+        let bytes = CVPixelBufferGetBaseAddress(buffer)!.assumingMemoryBound(to: UInt8.self)
+        let rowStride = CVPixelBufferGetBytesPerRow(buffer)
+        var sums = [Double](repeating: 0, count: 3)
+        var count = 0.0
+        for y in stride(from: 0, to: CVPixelBufferGetHeight(buffer), by: 8) {
+            for x in stride(from: 0, to: CVPixelBufferGetWidth(buffer), by: 8) {
+                for channel in 0..<3 { sums[channel] += Double(bytes[y * rowStride + x * 4 + channel]) }
+                count += 1
+            }
+        }
+        CVPixelBufferUnlockBaseAddress(buffer, .readOnly)
+        colors.append(sums.map { $0 / count })
+    }
+    try require(reader.status == .completed, "Read frame content")
+    return colors
+}
+
+func compareContent(_ output: AVAsset, _ source: AVAsset, name: String) throws {
+    let actual = try frameColors(output)
+    let expected = try frameColors(source)
+    try require(actual.count == expected.count, "\(name): content frame count")
+    for (index, pair) in zip(actual, expected).enumerated() {
+        // Allow lossy H.264 quantization while catching blank/reordered frames.
+        try require(zip(pair.0, pair.1).allSatisfy { abs($0 - $1) < 20 }, "\(name): frame \(index) content changed")
+    }
+}
+
 func resizedAsset(_ asset: AVAsset, preset: String) throws -> AVAsset {
     let exporter = AVAssetExportSession(asset: asset, presetName: preset)!
     exporter.outputURL = directory.appendingPathComponent("resize-\(UUID().uuidString).mov")
@@ -207,6 +248,7 @@ func export(_ asset: AVAsset, name: String, isExport: Bool, fileType: AVFileType
     let sourceTimes = try sampleTimes(asset)
     if isExport {
         try compare(actual, sourceTimes, name: "\(name) output")
+        try compareContent(saved, asset, name: name)
     } else {
         // AVFoundation may omit duplicate frames when containsTweening is false.
         // The preview is capped at 30 fps, including slower parts of VFR clips.
@@ -239,6 +281,7 @@ func export(_ asset: AVAsset, name: String, isExport: Bool, fileType: AVFileType
 }
 
 do {
+    if ProcessInfo.processInfo.environment["EXPORTER_TESTS"] != "lifecycle" {
     try require(NextLevelSessionExporter().videoMediaTimeScale == 0, "Existing callers retain default writer precision")
     for fps: Int32 in [24, 25, 30, 50, 60, 120, 240] {
         let source = try generate(name: "\(fps)fps", durations: Array(repeating: CMTime(value: 1, timescale: fps), count: Int(fps) * 2))
@@ -268,8 +311,137 @@ do {
     let slow = try editorAsset(slowSource)
     slow.scaleTimeRange(CMTimeRange(start: CMTime(value: 1, timescale: 2), duration: CMTime(value: 1, timescale: 1)), toDuration: CMTime(value: 4, timescale: 1))
     try export(editorAsset(slow, withAudio: true), name: "slow-motion", isExport: true)
+    let segmented = AVMutableComposition()
+    let segmentedTrack = segmented.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid)!
+    var insertionTime = CMTime.zero
+    for (index, speed) in [0.25, 0.5, 1.0, 2.0, 4.0].enumerated() {
+        let sourceRange = CMTimeRange(start: CMTime(value: Int64(index * 48), timescale: 120), duration: CMTime(value: 48, timescale: 120))
+        try segmentedTrack.insertTimeRange(sourceRange, of: slowSource.tracks(withMediaType: .video)[0], at: insertionTime)
+        let scaledDuration = CMTimeMultiplyByFloat64(sourceRange.duration, multiplier: 1 / speed)
+        segmentedTrack.scaleTimeRange(CMTimeRange(start: insertionTime, duration: sourceRange.duration), toDuration: scaledDuration)
+        insertionTime = insertionTime + scaledDuration
+    }
+    try export(editorAsset(segmented, withAudio: true), name: "five-variable-speed-segments", isExport: true)
     print("All frame timing checks passed. Fixtures: \(directory.path)")
+    }
 } catch {
     fputs("FAIL: \(error)\nFixtures: \(directory.path)\n", stderr)
+    exit(1)
+}
+
+func lifecycleExporter(_ asset: AVAsset) -> NextLevelSessionExporter {
+    let exporter = NextLevelSessionExporter(withAsset: asset)
+    exporter.outputURL = directory.appendingPathComponent("lifecycle-\(UUID().uuidString).mp4")
+    exporter.outputFileType = .mp4
+    exporter.videoMediaTimeScale = 120000
+    exporter.videoOutputConfiguration = [AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: 160, AVVideoHeightKey: 96]
+    let track = asset.tracks(withMediaType: .video)[0]
+    let composition = AVMutableVideoComposition()
+    composition.customVideoCompositorClass = TimingCompositor.self
+    composition.frameDuration = CMTime(value: 1, timescale: 30)
+    composition.sourceTrackIDForFrameTiming = track.trackID
+    composition.renderSize = size
+    composition.instructions = [TimingInstruction(track: track)]
+    exporter.videoComposition = composition
+    return exporter
+}
+
+func lifecycleResult(_ exporter: NextLevelSessionExporter, cancel: Bool = false) throws -> Result<AVAssetExportSession.Status, Error> {
+    var results: [Result<AVAssetExportSession.Status, Error>] = []
+    var allOnMainThread = true
+    exporter.export {
+        allOnMainThread = allOnMainThread && Thread.isMainThread
+        results.append($0)
+    }
+    if cancel {
+        exporter.cancelExport()
+        exporter.cancelExport() // Repeated cancellation must not double-complete.
+    }
+    try waitUntil("lifecycle completion") { !results.isEmpty }
+    RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+    try require(results.count == 1, "Expected exactly one completion, got \(results.count)")
+    try require(allOnMainThread, "Completion must run on the main thread")
+    return results[0]
+}
+
+func failure(_ result: Result<AVAssetExportSession.Status, Error>) throws -> Error {
+    switch result {
+    case .success(let status):
+        throw NSError(domain: "RegressionExpectedFailure", code: status.rawValue)
+    case .failure(let error):
+        return error
+    }
+}
+
+func isCancelled(_ error: Error) -> Bool {
+    guard let error = error as? NextLevelSessionExporterError else { return false }
+    if case .cancelled = error { return true }
+    return false
+}
+
+do {
+    if ProcessInfo.processInfo.environment["EXPORTER_TESTS"] != "timing" {
+        let asset = try editorAsset(generate(name: "lifecycle", durations: Array(repeating: CMTime(value: 1, timescale: 60), count: 120)))
+        let broken = lifecycleExporter(asset)
+        TimingCompositor.lock.lock()
+        TimingCompositor.failAt = CMTime(value: 1, timescale: 10)
+        TimingCompositor.lock.unlock()
+        let readError = try failure(lifecycleResult(broken))
+        TimingCompositor.lock.lock()
+        TimingCompositor.failAt = nil
+        TimingCompositor.lock.unlock()
+        try require(!isCancelled(readError), "A compositor/read failure was mislabeled as cancelled: \(readError)")
+        let nsError = readError as NSError
+        try require(nsError.domain == AVFoundationErrorDomain || nsError.domain == "ExporterRegressionCompositor", "Underlying reader error lost: \(nsError)")
+        try require(!FileManager.default.fileExists(atPath: broken.outputURL!.path), "Failed export left a partial file")
+        print("PASS compositor/read failure preserved: \(nsError.domain) \(nsError.code)")
+
+        let cancelled = lifecycleExporter(asset)
+        let cancelError = try failure(lifecycleResult(cancelled, cancel: true))
+        try require(isCancelled(cancelError), "User cancellation was not reported as cancelled")
+        try require(!FileManager.default.fileExists(atPath: cancelled.outputURL!.path), "Cancelled export left a partial file")
+        print("PASS deliberate cancellation, repeated cancellation and partial-file cleanup")
+
+        let missingAsset = NextLevelSessionExporter()
+        let missingError = try failure(lifecycleResult(missingAsset))
+        try require(!isCancelled(missingError), "Missing asset incorrectly reported cancellation")
+        print("PASS missing configuration completes once")
+
+        let missingOutput = lifecycleExporter(asset)
+        missingOutput.outputURL = nil
+        let missingOutputError = try failure(lifecycleResult(missingOutput))
+        try require(!isCancelled(missingOutputError), "Missing destination incorrectly reported cancellation")
+        print("PASS missing destination completes once")
+
+        let invalidSettings = lifecycleExporter(asset)
+        invalidSettings.videoOutputConfiguration = [AVVideoCodecKey: AVVideoCodecType.h264]
+        let settingsError = try failure(lifecycleResult(invalidSettings))
+        try require(!isCancelled(settingsError), "Invalid video settings incorrectly reported cancellation")
+        print("PASS invalid video settings stop setup and complete once")
+
+        let occupied = lifecycleExporter(asset)
+        let sentinel = Data("Do not remove a pre-existing file".utf8)
+        try sentinel.write(to: occupied.outputURL!)
+        let setupError = try failure(lifecycleResult(occupied))
+        try require(!isCancelled(setupError), "Writer setup error was reported as cancelled")
+        let preserved = try Data(contentsOf: occupied.outputURL!)
+        try require(preserved == sentinel, "Setup failure deleted or altered an existing file")
+        print("PASS existing output file reports a failure and remains untouched")
+
+        let unwritable = lifecycleExporter(asset)
+        unwritable.outputURL = directory.appendingPathComponent("missing-directory/output.mp4")
+        let destinationError = try failure(lifecycleResult(unwritable))
+        try require(!isCancelled(destinationError), "Invalid destination was reported as cancelled")
+        print("PASS invalid destination completes once with a failure")
+
+        let nextExport = lifecycleExporter(asset)
+        let nextStatus = try lifecycleResult(nextExport).get()
+        try require(nextStatus == .completed, "New export failed after cancellation/failure")
+        try compare(sampleTimes(AVURLAsset(url: nextExport.outputURL!)), sampleTimes(asset), name: "export after failure/cancellation")
+        print("PASS successful export after failure and cancellation")
+        print("All lifecycle checks passed.")
+    }
+} catch {
+    fputs("FAIL lifecycle: \(error)\nFixtures: \(directory.path)\n", stderr)
     exit(1)
 }

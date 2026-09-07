@@ -1,0 +1,19 @@
+name: Export regression tests
+
+on:
+  push:
+    branches: [main, 'codex/export-*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  regression:
+    runs-on: macos-14
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test real AVFoundation exports and lifecycle failures
+        run: bash Tests/Regression/run.sh
