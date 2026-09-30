@@ -124,6 +124,13 @@ open class NextLevelSessionExporter: NSObject {
         }
     }
     
+    /// Which side of the export failed: "reader", "writer", or nil when neither did.
+    /// Set before the completion handler fires, so it can be read inside it.
+    public private(set) var failureSource: String?
+    
+    /// True once `cancelExport()` has been called for the current export.
+    public private(set) var cancelRequested: Bool = false
+    
     // private instance vars
     
     fileprivate let InputQueueLabel = "NextLevelSessionExporterInputQueue"
@@ -196,6 +203,8 @@ extension NextLevelSessionExporter {
     public func export(renderHandler: RenderHandler? = nil,
                        progressHandler: ProgressHandler? = nil,
                        completionHandler: CompletionHandler? = nil) {
+        self.failureSource = nil
+        self.cancelRequested = false
         self._progressHandler = progressHandler
         self._renderHandler = renderHandler
         self._completionHandler = completionHandler
@@ -323,6 +332,7 @@ extension NextLevelSessionExporter {
     
     /// Cancels any export in progress.
     public func cancelExport() {
+        self.cancelRequested = true
         self._inputQueue.async {
             if self._writer?.status == .writing {
                 self._writer?.cancelWriting()
@@ -386,6 +396,12 @@ extension NextLevelSessionExporter {
             
             // setup pixelbuffer adaptor
             
+            // Only needed when a renderHandler will draw into the adaptor's buffers. Without one,
+            // every frame would still try (and fail with -6680: 32RGBA has no pixel format
+            // description on iOS) to allocate from this pool before falling back to appending
+            // the composited sample buffer, logging two lines per frame.
+            guard self._renderHandler != nil else { return }
+            
             var pixelBufferAttrib: [String : Any] = [:]
             pixelBufferAttrib[kCVPixelBufferPixelFormatTypeKey as String] = NSNumber(integerLiteral: Int(kCVPixelFormatType_32RGBA))
             if let videoComposition = self._videoOutput?.videoComposition {
@@ -399,6 +415,18 @@ extension NextLevelSessionExporter {
         }
     }
     
+    /// Uncompressed interleaved 16-bit stereo at 44.1 kHz: a format a 2-channel AAC writer
+    /// input can always take, whatever the source tracks were.
+    static let readerAudioSettings: [String: Any] = [
+        AVFormatIDKey: kAudioFormatLinearPCM,
+        AVNumberOfChannelsKey: 2,
+        AVSampleRateKey: 44100,
+        AVLinearPCMBitDepthKey: 16,
+        AVLinearPCMIsFloatKey: false,
+        AVLinearPCMIsBigEndianKey: false,
+        AVLinearPCMIsNonInterleaved: false,
+    ]
+    
     private func setupAudioOutput(withAsset asset: AVAsset) {
         let audioTracks = asset.tracks(withMediaType: AVMediaType.audio)
         
@@ -407,7 +435,12 @@ extension NextLevelSessionExporter {
             return
         }
 
-        self._audioOutput = AVAssetReaderAudioMixOutput(audioTracks: audioTracks, audioSettings: nil)
+        // Hand the writer PCM it can encode. With nil settings the mix output vends PCM in
+        // the SOURCE's channel count, and a 2-channel AAC writer input rejects anything
+        // wider (4.0 spatial capture, 5.1) with -11800/-12780 within the first second of
+        // an export - which, before failures outranked cancellation in complete(), was
+        // reported as a cancel at ~0% progress.
+        self._audioOutput = AVAssetReaderAudioMixOutput(audioTracks: audioTracks, audioSettings: Self.readerAudioSettings)
         self._audioOutput?.alwaysCopiesSampleData = false
         self._audioOutput?.audioMix = self.audioMix
         if let reader = self._reader,
@@ -606,12 +639,18 @@ extension NextLevelSessionExporter {
 
         // A failure can cancel the other participant as cleanup. Preserve the
         // original failure before considering either participant's cancellation.
-        if let reader = self._reader, reader.status == .failed {
-            self.complete(with: .failure(reader.error ?? NextLevelSessionExporterError.readingFailure))
-        } else if let writer = self._writer, writer.status == .failed {
-            self.complete(with: .failure(writer.error ?? NextLevelSessionExporterError.writingFailure))
-        } else if self._reader?.status == .cancelled || self._writer?.status == .cancelled {
-            self.complete(with: .failure(NextLevelSessionExporterError.cancelled))
+        let readerStatus = self._reader?.status ?? .unknown
+        let writerStatus = self._writer?.status ?? .unknown
+        if readerStatus == .failed {
+            self.failureSource = "reader"
+        } else if writerStatus == .failed {
+            self.failureSource = "writer"
+        } else {
+            self.failureSource = nil
+        }
+        if let error = Self.failureError(readerStatus: readerStatus, readerError: self._reader?.error,
+                                         writerStatus: writerStatus, writerError: self._writer?.error) {
+            self.complete(with: .failure(error))
         } else if self._reader == nil || self._writer == nil {
             self.complete(with: .failure(NextLevelSessionExporterError.setupFailure))
         } else {
@@ -640,6 +679,27 @@ extension NextLevelSessionExporter {
             }
         }
         completionHandler(result)
+    }
+
+    /// Turns the reader/writer end state into the error to report, or nil when the export
+    /// should be reported by its session status. Pure so the truth table is testable.
+    ///
+    /// Real failures outrank cancellation: when one side fails, finish() cancels the other
+    /// side to stop it, and checking that internal .cancelled first masked the real error
+    /// as a cancel. A genuine cancelExport() cancels both sides and fails neither, so it
+    /// still reports .cancelled.
+    internal static func failureError(readerStatus: AVAssetReader.Status, readerError: Error?,
+                                      writerStatus: AVAssetWriter.Status, writerError: Error?) -> Error? {
+        if readerStatus == .failed {
+            return readerError ?? NextLevelSessionExporterError.readingFailure
+        }
+        if writerStatus == .failed {
+            return writerError ?? NextLevelSessionExporterError.writingFailure
+        }
+        if readerStatus == .cancelled || writerStatus == .cancelled {
+            return NextLevelSessionExporterError.cancelled
+        }
+        return nil
     }
 
     // subclass and add more checks, if needed
@@ -671,6 +731,9 @@ extension NextLevelSessionExporter {
         self._progressHandler = nil
         self._renderHandler = nil
         self._completionHandler = nil
+        
+        self.failureSource = nil
+        self.cancelRequested = false
     }
     
 }

@@ -1,5 +1,6 @@
 // Standalone AVFoundation integration tests; run bash Tests/Regression/run.sh.
 import AVFoundation
+import AudioToolbox
 
 func require(_ condition: @autoclosure () -> Bool, _ message: String) throws {
     if !condition() { throw NSError(domain: "FrameTimingTests", code: 1, userInfo: [NSLocalizedDescriptionKey: message]) }
@@ -443,5 +444,269 @@ do {
     }
 } catch {
     fputs("FAIL lifecycle: \(error)\nFixtures: \(directory.path)\n", stderr)
+    exit(1)
+}
+
+// MARK: - Failure reporting and audio format
+
+struct MarkerError: Error {}
+
+func checkFailureErrorTruthTable() throws {
+    typealias E = NextLevelSessionExporterError
+    let check = NextLevelSessionExporter.failureError
+    // A failing side cancels the other as cleanup - the real error must win.
+    try require(check(.cancelled, nil, .failed, MarkerError()) is MarkerError, "writer failure with cancelled reader")
+    try require(check(.failed, MarkerError(), .cancelled, nil) is MarkerError, "reader failure with cancelled writer")
+    try require(check(.failed, MarkerError(), .failed, nil) is MarkerError, "reader failure outranks writer failure")
+    try require(check(.failed, nil, .cancelled, nil) as? E == .readingFailure, "reader failure without error")
+    try require(check(.cancelled, nil, .failed, nil) as? E == .writingFailure, "writer failure without error")
+    try require(check(.cancelled, nil, .cancelled, nil) as? E == .cancelled, "genuine cancel")
+    try require(check(.reading, nil, .cancelled, nil) as? E == .cancelled, "writer-only cancel")
+    try require(check(.completed, nil, .completed, nil) == nil, "healthy completion")
+    try require(check(.completed, nil, .writing, nil) == nil, "healthy in-flight statuses")
+    print("PASS failureError truth table")
+}
+
+// Clips are synthesised at runtime (no fixture files): h264 video plus an N-channel tone.
+// AAC is tried first, as phones record it; LPCM in a .mov is the fallback when the
+// platform's AAC encoder will not take the layout. Either way the reader-side conversion
+// to stereo is what is under test.
+let clipSampleRate: Double = 48000
+
+func channelLayoutTags(_ channels: Int) -> [AudioChannelLayoutTag?] {
+    switch channels {
+    case 4: return [kAudioChannelLayoutTag_Quadraphonic, kAudioChannelLayoutTag_AAC_4_0]
+    case 6: return [kAudioChannelLayoutTag_MPEG_5_1_A, kAudioChannelLayoutTag_AAC_5_1]
+    default: return [nil]
+    }
+}
+
+// AVAssetWriterInput raises an uncatchable Objective-C exception for a layout its encoder
+// does not support, so only offer AAC layouts the encoder advertises.
+func aacLayoutTags(_ channels: Int) -> [AudioChannelLayoutTag?] {
+    let preferred = channelLayoutTags(channels)
+    guard preferred.contains(where: { $0 != nil }) else { return preferred }
+    var asbd = AudioStreamBasicDescription(mSampleRate: clipSampleRate, mFormatID: kAudioFormatMPEG4AAC, mFormatFlags: 0, mBytesPerPacket: 0, mFramesPerPacket: 1024, mBytesPerFrame: 0, mChannelsPerFrame: UInt32(channels), mBitsPerChannel: 0, mReserved: 0)
+    let asbdSize = UInt32(MemoryLayout<AudioStreamBasicDescription>.size)
+    var size: UInt32 = 0
+    guard AudioFormatGetPropertyInfo(kAudioFormatProperty_AvailableEncodeChannelLayoutTags, asbdSize, &asbd, &size) == noErr, size > 0 else { return [] }
+    var available = [AudioChannelLayoutTag](repeating: 0, count: Int(size) / MemoryLayout<AudioChannelLayoutTag>.size)
+    guard AudioFormatGetProperty(kAudioFormatProperty_AvailableEncodeChannelLayoutTags, asbdSize, &asbd, &size, &available) == noErr else { return [] }
+    return preferred.filter { tag in tag.map { available.contains($0) } ?? false }
+}
+
+func layout(_ tag: AudioChannelLayoutTag) -> AudioChannelLayout {
+    var layout = AudioChannelLayout()
+    layout.mChannelLayoutTag = tag
+    return layout
+}
+
+func audioChannelCount(_ asset: AVAsset) -> Int? {
+    guard let description = asset.tracks(withMediaType: .audio).first?.formatDescriptions.first,
+          let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(description as! CMAudioFormatDescription) else { return nil }
+    return Int(asbd.pointee.mChannelsPerFrame)
+}
+
+func audioFormatID(_ asset: AVAsset) -> AudioFormatID? {
+    guard let description = asset.tracks(withMediaType: .audio).first?.formatDescriptions.first else { return nil }
+    return CMFormatDescriptionGetMediaSubType(description as! CMFormatDescription)
+}
+
+func pcmSample(channels: Int, frames: Int, start: Int, format: CMAudioFormatDescription) throws -> CMSampleBuffer {
+    var samples = [Int16](repeating: 0, count: frames * channels)
+    for frame in 0..<frames {
+        let value = Int16(sin(Double(start + frame) / clipSampleRate * 440 * 2 * .pi) * 4000)
+        for channel in 0..<channels { samples[frame * channels + channel] = value }
+    }
+    let length = samples.count * 2
+    var block: CMBlockBuffer?
+    try require(CMBlockBufferCreateWithMemoryBlock(allocator: nil, memoryBlock: nil, blockLength: length, blockAllocator: nil, customBlockSource: nil, offsetToData: 0, dataLength: length, flags: kCMBlockBufferAssureMemoryNowFlag, blockBufferOut: &block) == noErr, "Audio block")
+    try require(samples.withUnsafeBytes { CMBlockBufferReplaceDataBytes(with: $0.baseAddress!, blockBuffer: block!, offsetIntoDestination: 0, dataLength: length) } == noErr, "Audio bytes")
+    var timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: CMTimeScale(clipSampleRate)), presentationTimeStamp: CMTime(value: CMTimeValue(start), timescale: CMTimeScale(clipSampleRate)), decodeTimeStamp: .invalid)
+    var sampleSize = channels * 2
+    var sample: CMSampleBuffer?
+    try require(CMSampleBufferCreateReady(allocator: nil, dataBuffer: block, formatDescription: format, sampleCount: frames, sampleTimingEntryCount: 1, sampleTimingArray: &timing, sampleSizeEntryCount: 1, sampleSizeArray: &sampleSize, sampleBufferOut: &sample) == noErr, "Audio sample")
+    return sample!
+}
+
+func writeClip(url: URL, fileType: AVFileType, audioSettings: [String: Any], channels: Int, seconds: Double) throws {
+    let writer = try AVAssetWriter(outputURL: url, fileType: fileType)
+    let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: [AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: Int(size.width), AVVideoHeightKey: Int(size.height)])
+    let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: videoInput, sourcePixelBufferAttributes: [
+        kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+        kCVPixelBufferWidthKey as String: Int(size.width), kCVPixelBufferHeightKey as String: Int(size.height)
+    ])
+    let audioInput = AVAssetWriterInput(mediaType: .audio, outputSettings: audioSettings)
+    try require(writer.canAdd(videoInput) && writer.canAdd(audioInput), "Clip writer refused inputs")
+    writer.add(videoInput)
+    writer.add(audioInput)
+    try require(writer.startWriting(), "Start clip writer: \(String(describing: writer.error))")
+    writer.startSession(atSourceTime: .zero)
+
+    var asbd = AudioStreamBasicDescription(mSampleRate: clipSampleRate, mFormatID: kAudioFormatLinearPCM, mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked, mBytesPerPacket: UInt32(2 * channels), mFramesPerPacket: 1, mBytesPerFrame: UInt32(2 * channels), mChannelsPerFrame: UInt32(channels), mBitsPerChannel: 16, mReserved: 0)
+    var format: CMAudioFormatDescription?
+    if let tag = channelLayoutTags(channels).compactMap({ $0 }).first {
+        var channelLayout = layout(tag)
+        CMAudioFormatDescriptionCreate(allocator: nil, asbd: &asbd, layoutSize: MemoryLayout<AudioChannelLayout>.size, layout: &channelLayout, magicCookieSize: 0, magicCookie: nil, extensions: nil, formatDescriptionOut: &format)
+    } else {
+        CMAudioFormatDescriptionCreate(allocator: nil, asbd: &asbd, layoutSize: 0, layout: nil, magicCookieSize: 0, magicCookie: nil, extensions: nil, formatDescriptionOut: &format)
+    }
+    try require(format != nil, "Audio format description")
+
+    // Feed both inputs as they become ready: the writer holds back an input that runs
+    // ahead, so "all video then all audio" would deadlock.
+    let group = DispatchGroup()
+    let lock = NSLock()
+    var failure: Error?
+    func record(_ error: Error) { lock.lock(); if failure == nil { failure = error }; lock.unlock() }
+    let frameCount = Int(seconds * 30)
+    var frame = 0
+    var videoDone = false
+    group.enter()
+    videoInput.requestMediaDataWhenReady(on: DispatchQueue(label: "clip.video")) {
+        while videoInput.isReadyForMoreMediaData && !videoDone {
+            do {
+                guard frame < frameCount else { throw CancellationError() }
+                var buffer: CVPixelBuffer?
+                try require(CVPixelBufferPoolCreatePixelBuffer(nil, adaptor.pixelBufferPool!, &buffer) == kCVReturnSuccess, "Clip frame")
+                CVPixelBufferLockBaseAddress(buffer!, [])
+                memset(CVPixelBufferGetBaseAddress(buffer!)!, Int32((frame * 7) % 200 + 30), CVPixelBufferGetBytesPerRow(buffer!) * CVPixelBufferGetHeight(buffer!))
+                CVPixelBufferUnlockBaseAddress(buffer!, [])
+                try require(adaptor.append(buffer!, withPresentationTime: CMTime(value: CMTimeValue(frame), timescale: 30)), "Clip video append: \(String(describing: writer.error))")
+                frame += 1
+            } catch {
+                if !(error is CancellationError) { record(error) }
+                videoDone = true
+                videoInput.markAsFinished()
+                group.leave()
+            }
+        }
+    }
+    let audioFrameCount = Int(seconds * clipSampleRate)
+    var audioFrame = 0
+    var audioDone = false
+    group.enter()
+    audioInput.requestMediaDataWhenReady(on: DispatchQueue(label: "clip.audio")) {
+        while audioInput.isReadyForMoreMediaData && !audioDone {
+            do {
+                guard audioFrame < audioFrameCount else { throw CancellationError() }
+                let frames = min(4800, audioFrameCount - audioFrame)
+                let sample = try pcmSample(channels: channels, frames: frames, start: audioFrame, format: format!)
+                try require(audioInput.append(sample), "Clip audio append: \(String(describing: writer.error))")
+                audioFrame += frames
+            } catch {
+                if !(error is CancellationError) { record(error) }
+                audioDone = true
+                audioInput.markAsFinished()
+                group.leave()
+            }
+        }
+    }
+    // An encoder that will not take a layout never becomes ready rather than failing.
+    guard group.wait(timeout: .now() + 20) == .success else {
+        writer.cancelWriting()
+        throw NSError(domain: "AudioFormatTests", code: 1, userInfo: [NSLocalizedDescriptionKey: "Clip writing stalled"])
+    }
+    if let failure = failure { writer.cancelWriting(); throw failure }
+    let finished = DispatchSemaphore(value: 0)
+    writer.finishWriting { finished.signal() }
+    try require(finished.wait(timeout: .now() + 20) == .success && writer.status == .completed, "Finish clip: \(String(describing: writer.error))")
+}
+
+func multichannelClip(channels: Int) throws -> (asset: AVAsset, encoding: String) {
+    var candidates: [(String, AVFileType, [String: Any])] = []
+    for tag in aacLayoutTags(channels) {
+        var settings: [String: Any] = [AVFormatIDKey: kAudioFormatMPEG4AAC, AVNumberOfChannelsKey: channels, AVSampleRateKey: clipSampleRate, AVEncoderBitRateKey: 64000 * channels]
+        if let tag = tag { var channelLayout = layout(tag); settings[AVChannelLayoutKey] = Data(bytes: &channelLayout, count: MemoryLayout<AudioChannelLayout>.size) }
+        candidates.append(("AAC", .mp4, settings))
+    }
+    for tag in channelLayoutTags(channels) {
+        var settings: [String: Any] = [AVFormatIDKey: kAudioFormatLinearPCM, AVNumberOfChannelsKey: channels, AVSampleRateKey: clipSampleRate, AVLinearPCMBitDepthKey: 16, AVLinearPCMIsFloatKey: false, AVLinearPCMIsBigEndianKey: false, AVLinearPCMIsNonInterleaved: false]
+        if let tag = tag { var channelLayout = layout(tag); settings[AVChannelLayoutKey] = Data(bytes: &channelLayout, count: MemoryLayout<AudioChannelLayout>.size) }
+        candidates.append(("LPCM", .mov, settings))
+    }
+    var lastError: Error?
+    for (name, fileType, settings) in candidates {
+        let url = directory.appendingPathComponent("audio-\(channels)ch-\(UUID().uuidString).\(fileType == .mp4 ? "mp4" : "mov")")
+        do {
+            try writeClip(url: url, fileType: fileType, audioSettings: settings, channels: channels, seconds: 2)
+            let asset = AVURLAsset(url: url)
+            // Only a clip that really carries N channels may prove anything.
+            if audioChannelCount(asset) == channels { return (asset, name) }
+        } catch {
+            lastError = error
+        }
+    }
+    throw lastError ?? NSError(domain: "AudioFormatTests", code: 2, userInfo: [NSLocalizedDescriptionKey: "No \(channels)ch encoding worked"])
+}
+
+func checkMultichannelAudioExportsAsStereo() throws {
+    for channels in [1, 2, 4, 6] {
+        let (source, encoding) = try multichannelClip(channels: channels)
+        // Mirrors the app: a composition with the video track and the first audio track.
+        let composition = AVMutableComposition()
+        let range = CMTimeRange(start: .zero, duration: source.duration)
+        try composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid)!.insertTimeRange(range, of: source.tracks(withMediaType: .video)[0], at: .zero)
+        try composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)!.insertTimeRange(range, of: source.tracks(withMediaType: .audio)[0], at: .zero)
+
+        let exporter = NextLevelSessionExporter(withAsset: composition)
+        exporter.outputURL = directory.appendingPathComponent("audio-\(channels)ch-export.mp4")
+        exporter.outputFileType = .mp4
+        exporter.videoOutputConfiguration = [AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: Int(size.width), AVVideoHeightKey: Int(size.height), AVVideoScalingModeKey: AVVideoScalingModeResizeAspectFill]
+        exporter.audioOutputConfiguration = [AVFormatIDKey: kAudioFormatMPEG4AAC, AVEncoderBitRateKey: NSNumber(integerLiteral: 128000), AVNumberOfChannelsKey: NSNumber(integerLiteral: 2), AVSampleRateKey: NSNumber(value: Float(44100))]
+        var result: Result<AVAssetExportSession.Status, Error>?
+        exporter.export { result = $0 }
+        try waitUntil("export \(channels)ch audio") { result != nil }
+        switch result! {
+        case .success(let status):
+            try require(status == .completed, "\(channels)ch source: status \(status.rawValue)")
+        case .failure(let error):
+            let nsError = error as NSError
+            let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError
+            throw NSError(domain: "AudioFormatTests", code: 3, userInfo: [NSLocalizedDescriptionKey: "\(channels)ch source (\(encoding)) failed in \(exporter.failureSource ?? "-"): \(nsError.domain) \(nsError.code), underlying \(underlying?.domain ?? "-") \(underlying?.code ?? 0)"])
+        }
+        let output = AVURLAsset(url: exporter.outputURL!)
+        try require(audioChannelCount(output) == 2, "\(channels)ch source: output has \(audioChannelCount(output) ?? 0) channels")
+        try require(audioFormatID(output) == kAudioFormatMPEG4AAC, "\(channels)ch source: output audio is not AAC")
+        print("PASS \(channels)ch \(encoding) source audio exports as 2ch AAC")
+    }
+}
+
+// The completion handler must be able to read the new diagnostics. Exactly-once delivery,
+// "failure is not cancellation" and file cleanup are covered by the lifecycle checks above.
+func diagnosticsInsideHandler(_ exporter: NextLevelSessionExporter, cancel: Bool = false) throws -> (String?, Bool) {
+    var seen: [(String?, Bool)] = []
+    exporter.export { _ in seen.append((exporter.failureSource, exporter.cancelRequested)) }
+    if cancel { exporter.cancelExport() }
+    try waitUntil("diagnostics completion") { !seen.isEmpty }
+    return seen[0]
+}
+
+func checkDiagnostics() throws {
+    let asset = try editorAsset(generate(name: "diagnostics", durations: Array(repeating: CMTime(value: 1, timescale: 60), count: 120)))
+    TimingCompositor.lock.lock()
+    TimingCompositor.failAt = CMTime(value: 1, timescale: 10)
+    TimingCompositor.lock.unlock()
+    let failed = try diagnosticsInsideHandler(lifecycleExporter(asset))
+    TimingCompositor.lock.lock()
+    TimingCompositor.failAt = nil
+    TimingCompositor.lock.unlock()
+    try require(failed.0 == "reader" && !failed.1, "Compositor failure: failureSource \(failed.0 ?? "nil"), cancelRequested \(failed.1)")
+    let cancelled = try diagnosticsInsideHandler(lifecycleExporter(asset), cancel: true)
+    try require(cancelled.0 == nil && cancelled.1, "Cancel: failureSource \(cancelled.0 ?? "nil"), cancelRequested \(cancelled.1)")
+    let setup = try diagnosticsInsideHandler(NextLevelSessionExporter())
+    try require(setup.0 == nil && !setup.1, "Setup failure: failureSource \(setup.0 ?? "nil"), cancelRequested \(setup.1)")
+    print("PASS failureSource/cancelRequested readable inside the completion handler")
+}
+
+do {
+    if ProcessInfo.processInfo.environment["EXPORTER_TESTS"] != "timing" {
+        try checkFailureErrorTruthTable()
+        try checkMultichannelAudioExportsAsStereo()
+        try checkDiagnostics()
+        print("All failure reporting and audio format checks passed.")
+    }
+} catch {
+    fputs("FAIL failure reporting/audio: \(error)\nFixtures: \(directory.path)\n", stderr)
     exit(1)
 }

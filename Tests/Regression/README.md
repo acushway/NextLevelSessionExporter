@@ -44,6 +44,23 @@ exporter instance; applications should use a new instance for each export.
 The failure-reporting change is separate from the opt-in timestamp precision
 commit. Consumers can pin the timing commit without adopting lifecycle changes.
 
+## Failure reporting diagnostics and audio format
+
+These run with the lifecycle checks (skipped by `EXPORTER_TESTS=timing`):
+
+- `failureError(...)`'s truth table: a reader or writer failure outranks the
+  cancellation `finish()` applies to the other side, and a genuine cancel on
+  both sides is still `cancelled`.
+- `failureSource` and `cancelRequested` are readable inside the completion
+  handler: `"reader"` for the failing compositor, `nil` and `true` for a real
+  `cancelExport()`, `nil` and `false` for a setup failure.
+- Clips synthesised at runtime with 1, 2, 4 and 6 channel audio (AAC, or LPCM in
+  a .mov when the encoder will not take the layout) export to 2-channel AAC.
+
+The multichannel failure only reproduces with iOS encoders; macOS accepts the
+wider PCM. Run the suite inside a booted iOS simulator to guard it:
+`SIMULATOR_UDID=<udid> bash Tests/Regression/run.sh`.
+
 ## Latest local validation
 
 On 2026-09-07 with Xcode 26.6, all 30 cases passed: 22 timing/content cases and
