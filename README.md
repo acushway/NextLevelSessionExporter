@@ -120,6 +120,20 @@ exporter.export(progressHandler: { (progress) in
 })
 ```
 
+## Near-end reader failures (2.1.0)
+
+Some files (often downloaded .mp4s) make `AVAssetReader` fail a second or two before the
+end, for example with `AVFoundationErrorDomain` -11880 / `NSOSStatusErrorDomain` -12551.
+Set `nearEndReaderFailureTolerance` (seconds, default `0` = off) to keep what was written
+instead: when the reader fails within that many seconds of the end and at least 2 s of
+video were written, the file is finished at the last video frame and the export reports
+`.completed`, with `nearEndRecovery` describing what was left out. If the writer cannot
+finish, the original reader error is reported and `nearEndRecoveryFailed` is true.
+Interruption (-11847) and media services reset (-11819) are never rescued, and neither are
+underlying OSStatus codes listed in `nearEndExcludedUnderlyingOSStatus` (for errors the caller
+handles itself, for example by restarting the export). For any export,
+`lastWrittenVideoTime`, `lastWrittenAudioTime` and `exportDuration` show how far it got.
+
 ## Documentation
 
 You can find [the docs here](https://nextlevel.github.io/NextLevelSessionExporter). Documentation is generated with [jazzy](https://github.com/realm/jazzy) and hosted on [GitHub-Pages](https://pages.github.com).

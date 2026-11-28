@@ -49,6 +49,24 @@ public enum NextLevelSessionExporterError: Error, CustomStringConvertible {
     }
 }
 
+/// Describes an export that was rescued after the reader failed close to the end.
+/// See `NextLevelSessionExporter.nearEndReaderFailureTolerance`.
+public struct NearEndRecovery {
+    /// The reader error that was ignored.
+    public let readerErrorDomain: String
+    public let readerErrorCode: Int
+    /// The reader error's `NSUnderlyingErrorKey`, if it had one.
+    public let underlyingDomain: String?
+    public let underlyingCode: Int?
+    /// Export duration minus the end of the last video frame kept, in seconds.
+    public let secondsMissing: TimeInterval
+    /// Last video and audio presentation times written, relative to `timeRange.start`.
+    public let lastVideoTime: TimeInterval
+    public let lastAudioTime: TimeInterval?
+    /// The duration the export expected, in seconds.
+    public let duration: TimeInterval
+}
+
 // MARK: - NextLevelSessionExporter
 
 /// 🔄 NextLevelSessionExporter, export and transcode media in Swift
@@ -131,6 +149,42 @@ open class NextLevelSessionExporter: NSObject {
     /// True once `cancelExport()` has been called for the current export.
     public private(set) var cancelRequested: Bool = false
     
+    /// When the reader fails within this many seconds of the end (and at least 2 s of video
+    /// were written), finish the file with what was written and report success instead of
+    /// the reader error. Zero (the default) turns this off. Interruption (-11847) and media
+    /// services reset (-11819) reader errors are never rescued.
+    public var nearEndReaderFailureTolerance: TimeInterval = 0
+
+    /// Underlying OSStatus codes (the reader error's `NSUnderlyingErrorKey` in
+    /// NSOSStatusErrorDomain) that are never rescued, so the caller can handle them its own
+    /// way, for example by restarting the export.
+    public var nearEndExcludedUnderlyingOSStatus: Set<Int> = []
+
+    /// Set when the current export succeeded through a near-end rescue, nil otherwise.
+    /// Set before the completion handler fires.
+    public private(set) var nearEndRecovery: NearEndRecovery?
+    
+    /// True when a near-end rescue was attempted but the writer could not finish the file.
+    /// The export then reports the original reader error, with `failureSource` "reader".
+    public private(set) var nearEndRecoveryFailed: Bool = false
+    
+    /// Last video presentation time written, in seconds relative to `timeRange.start`;
+    /// nil before any video sample was written. Read it in the completion handler.
+    public var lastWrittenVideoTime: TimeInterval? {
+        return self._lastSamplePresentationTime.isNumeric ? CMTimeGetSeconds(self._lastSamplePresentationTime) : nil
+    }
+    
+    /// Last audio presentation time written, in seconds relative to `timeRange.start`;
+    /// nil before any audio sample was written. Read it in the completion handler.
+    public var lastWrittenAudioTime: TimeInterval? {
+        return self._lastAudioPresentationTime.isNumeric ? CMTimeGetSeconds(self._lastAudioPresentationTime) : nil
+    }
+    
+    /// The duration of the current export, in seconds (the time range, or the asset's duration).
+    public var exportDuration: TimeInterval {
+        return self._duration
+    }
+    
     // private instance vars
     
     fileprivate let InputQueueLabel = "NextLevelSessionExporterInputQueue"
@@ -155,6 +209,13 @@ open class NextLevelSessionExporter: NSObject {
     fileprivate var _outputFileExistedBeforeExport = false
     fileprivate var _duration: TimeInterval = 0
     fileprivate var _lastSamplePresentationTime: CMTime = .invalid
+    fileprivate var _lastAudioPresentationTime: CMTime = .invalid
+    fileprivate var _lastVideoSampleDuration: CMTime = .invalid
+    // Written on the input queue as each input is marked finished; read in finish().
+    fileprivate var _videoInputFinished = false
+    fileprivate var _audioInputFinished = false
+    // finish() started finishWriting for a near-end rescue (main thread only).
+    fileprivate var _nearEndRescueInFlight = false
     
     // MARK: - object lifecycle
     
@@ -205,6 +266,7 @@ extension NextLevelSessionExporter {
                        completionHandler: CompletionHandler? = nil) {
         self.failureSource = nil
         self.cancelRequested = false
+        self.resetNearEndState()
         self._progressHandler = progressHandler
         self._renderHandler = renderHandler
         self._completionHandler = completionHandler
@@ -333,6 +395,9 @@ extension NextLevelSessionExporter {
     /// Cancels any export in progress.
     public func cancelExport() {
         self.cancelRequested = true
+        if Thread.isMainThread && self._nearEndRescueInFlight {
+            return // the rescue's finishWriting callback reports the cancel
+        }
         self._inputQueue.async {
             if self._writer?.status == .writing {
                 self._writer?.cancelWriting()
@@ -477,7 +542,13 @@ extension NextLevelSessionExporter {
             guard self._reader?.status == .reading && self._writer?.status == .writing,
                   let sampleBuffer = output.copyNextSampleBuffer() else {
                 input.markAsFinished()
+                if input === self._videoInput { self._videoInputFinished = true }
+                if input === self._audioInput { self._audioInputFinished = true }
                 return false
+            }
+            
+            if self._audioOutput == output {
+                self._lastAudioPresentationTime = CMSampleBufferGetPresentationTimeStamp(sampleBuffer) - self.timeRange.start
             }
             
             var handled = false
@@ -485,6 +556,7 @@ extension NextLevelSessionExporter {
             if self._videoOutput == output {
                 // determine progress
                 self._lastSamplePresentationTime = CMSampleBufferGetPresentationTimeStamp(sampleBuffer) - self.timeRange.start
+                self._lastVideoSampleDuration = CMSampleBufferGetDuration(sampleBuffer)
                 let progress = self._duration == 0 ? 1 : Float(CMTimeGetSeconds(self._lastSamplePresentationTime) / self._duration)
                 self.updateProgress(progress: progress)
                 
@@ -620,6 +692,41 @@ extension NextLevelSessionExporter {
         } else if self._writer?.status == .failed {
             self._reader?.cancelReading()
             self.complete()
+        } else if self._reader?.status == .failed, !self.cancelRequested, let writer = self._writer,
+                  let recovery = self.nearEndRecoveryCandidate() {
+            // The reader gave up close to the end: keep what was written.
+            // Only inputs of this writer (a reused exporter can hold a stale input).
+            if let videoInput = self._videoInput, !self._videoInputFinished, writer.inputs.contains(videoInput) { videoInput.markAsFinished() }
+            if let audioInput = self._audioInput, !self._audioInputFinished, writer.inputs.contains(audioInput) { audioInput.markAsFinished() }
+            // End with the last video frame, so audio that got further is not left running
+            // over a frozen picture.
+            var end = self.timeRange.start + self._lastSamplePresentationTime
+            if self._lastVideoSampleDuration.isNumeric && self._lastVideoSampleDuration > .zero {
+                end = end + self._lastVideoSampleDuration
+            }
+            writer.endSession(atSourceTime: end)
+            // cancelExport() must not cancel the writer while it finishes; the callback handles a cancel.
+            self._nearEndRescueInFlight = true
+            writer.finishWriting {
+                DispatchQueue.main.async {
+                    // Ignore a late callback from an export this exporter no longer runs.
+                    guard self._writer === writer else { return }
+                    self._nearEndRescueInFlight = false
+                    if self.cancelRequested {
+                        self.failureSource = nil
+                        self.complete(with: .failure(NextLevelSessionExporterError.cancelled))
+                        self.reset()
+                    } else if writer.status == .completed {
+                        self.nearEndRecovery = recovery
+                        self.failureSource = nil
+                        self.complete(with: .success(.completed))
+                    } else {
+                        // complete() reports the original reader error, failureSource "reader".
+                        self.nearEndRecoveryFailed = true
+                        self.complete()
+                    }
+                }
+            }
         } else if self._reader?.status == .failed {
             self._writer?.cancelWriting()
             self.complete()
@@ -628,6 +735,51 @@ extension NextLevelSessionExporter {
                 self.complete()
             }
         }
+    }
+    
+    /// The rescue to apply when the reader has failed, or nil when it must not be rescued.
+    /// Called on main from finish(), after both inputs have stopped.
+    internal func nearEndRecoveryCandidate() -> NearEndRecovery? {
+        guard self.nearEndReaderFailureTolerance > 0,
+              self._reader?.status == .failed,
+              self._writer?.status == .writing,
+              let lastVideoTime = self.lastWrittenVideoTime,
+              lastVideoTime.isFinite, lastVideoTime >= 2 else {
+            return nil
+        }
+        guard self._duration.isFinite, self._duration > 0,
+              self._duration - lastVideoTime <= self.nearEndReaderFailureTolerance else { return nil }
+        // What is actually left out: the kept file runs to the end of the last video frame.
+        var lastFrameEnd = lastVideoTime
+        if self._lastVideoSampleDuration.isNumeric && self._lastVideoSampleDuration > .zero {
+            lastFrameEnd += CMTimeGetSeconds(self._lastVideoSampleDuration)
+        }
+        let secondsMissing = max(0, self._duration - lastFrameEnd)
+        let error = (self._reader?.error ?? NextLevelSessionExporterError.readingFailure) as NSError
+        if error.domain == AVFoundationErrorDomain,
+           error.code == -11847 || error.code == -11819 {
+            return nil // operation interrupted / media services reset: the app retries these itself
+        }
+        let underlying = error.userInfo[NSUnderlyingErrorKey] as? NSError
+        if let underlying = underlying, underlying.domain == NSOSStatusErrorDomain,
+           self.nearEndExcludedUnderlyingOSStatus.contains(underlying.code) {
+            return nil // the caller handles this one itself
+        }
+        return NearEndRecovery(readerErrorDomain: error.domain, readerErrorCode: error.code,
+                               underlyingDomain: underlying?.domain, underlyingCode: underlying?.code,
+                               secondsMissing: secondsMissing, lastVideoTime: lastVideoTime,
+                               lastAudioTime: self.lastWrittenAudioTime, duration: self._duration)
+    }
+    
+    private func resetNearEndState() {
+        self.nearEndRecovery = nil
+        self.nearEndRecoveryFailed = false
+        self._lastSamplePresentationTime = .invalid
+        self._lastAudioPresentationTime = .invalid
+        self._lastVideoSampleDuration = .invalid
+        self._videoInputFinished = false
+        self._audioInputFinished = false
+        self._nearEndRescueInFlight = false
     }
     
     internal func complete() {
@@ -734,6 +886,7 @@ extension NextLevelSessionExporter {
         
         self.failureSource = nil
         self.cancelRequested = false
+        self.resetNearEndState()
     }
     
 }

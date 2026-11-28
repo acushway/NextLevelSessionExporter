@@ -699,11 +699,165 @@ func checkDiagnostics() throws {
     print("PASS failureSource/cancelRequested readable inside the completion handler")
 }
 
+// MARK: - Near-end reader failure rescue
+
+// A 10 s h264 + SILENT stereo AAC mp4 with the moov atom first, then cut short: the index
+// still lists every sample but the last bytes of mdat are gone, so AVAssetReader fails with
+// -11880 / -12551 ("invalid sample cursor") close to the end, as some downloaded files do.
+func truncatedClip(keeping fraction: Double) throws -> AVAsset {
+    let full = directory.appendingPathComponent("truncate-source.mp4")
+    if !FileManager.default.fileExists(atPath: full.path) {
+        let writer = try AVAssetWriter(outputURL: full, fileType: .mp4)
+        writer.shouldOptimizeForNetworkUse = true // moov before mdat, so truncation keeps the index
+        let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: [AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: Int(size.width), AVVideoHeightKey: Int(size.height)])
+        let adaptor = AVAssetWriterInputPixelBufferAdaptor(assetWriterInput: videoInput, sourcePixelBufferAttributes: [
+            kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+            kCVPixelBufferWidthKey as String: Int(size.width), kCVPixelBufferHeightKey as String: Int(size.height)
+        ])
+        let audioInput = AVAssetWriterInput(mediaType: .audio, outputSettings: [AVFormatIDKey: kAudioFormatMPEG4AAC, AVNumberOfChannelsKey: 2, AVSampleRateKey: clipSampleRate, AVEncoderBitRateKey: 128000])
+        writer.add(videoInput)
+        writer.add(audioInput)
+        try require(writer.startWriting(), "Start truncation clip writer: \(String(describing: writer.error))")
+        writer.startSession(atSourceTime: .zero)
+        var asbd = AudioStreamBasicDescription(mSampleRate: clipSampleRate, mFormatID: kAudioFormatLinearPCM, mFormatFlags: kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked, mBytesPerPacket: 4, mFramesPerPacket: 1, mBytesPerFrame: 4, mChannelsPerFrame: 2, mBitsPerChannel: 16, mReserved: 0)
+        var format: CMAudioFormatDescription?
+        CMAudioFormatDescriptionCreate(allocator: nil, asbd: &asbd, layoutSize: 0, layout: nil, magicCookieSize: 0, magicCookie: nil, extensions: nil, formatDescriptionOut: &format)
+        let seconds = 10.0
+        let group = DispatchGroup()
+        var frame = 0, audioFrame = 0
+        var videoDone = false, audioDone = false
+        group.enter()
+        videoInput.requestMediaDataWhenReady(on: DispatchQueue(label: "truncate.video")) {
+            while videoInput.isReadyForMoreMediaData && !videoDone {
+                var buffer: CVPixelBuffer?
+                if frame < Int(seconds * 30), CVPixelBufferPoolCreatePixelBuffer(nil, adaptor.pixelBufferPool!, &buffer) == kCVReturnSuccess {
+                    CVPixelBufferLockBaseAddress(buffer!, [])
+                    let bytes = CVPixelBufferGetBaseAddress(buffer!)!.assumingMemoryBound(to: UInt8.self)
+                    for i in 0..<(CVPixelBufferGetBytesPerRow(buffer!) * CVPixelBufferGetHeight(buffer!)) { bytes[i] = UInt8((i * 31 + frame * 17) % 251) }
+                    CVPixelBufferUnlockBaseAddress(buffer!, [])
+                    if adaptor.append(buffer!, withPresentationTime: CMTime(value: CMTimeValue(frame), timescale: 30)) { frame += 1; continue }
+                }
+                videoDone = true; videoInput.markAsFinished(); group.leave()
+            }
+        }
+        group.enter()
+        audioInput.requestMediaDataWhenReady(on: DispatchQueue(label: "truncate.audio")) {
+            while audioInput.isReadyForMoreMediaData && !audioDone {
+                let total = Int(seconds * clipSampleRate)
+                if audioFrame < total {
+                    // Silence: zeroed PCM.
+                    let frames = min(4800, total - audioFrame), length = frames * 4
+                    var block: CMBlockBuffer?
+                    CMBlockBufferCreateWithMemoryBlock(allocator: nil, memoryBlock: nil, blockLength: length, blockAllocator: nil, customBlockSource: nil, offsetToData: 0, dataLength: length, flags: kCMBlockBufferAssureMemoryNowFlag, blockBufferOut: &block)
+                    CMBlockBufferFillDataBytes(with: 0, blockBuffer: block!, offsetIntoDestination: 0, dataLength: length)
+                    var timing = CMSampleTimingInfo(duration: CMTime(value: 1, timescale: CMTimeScale(clipSampleRate)), presentationTimeStamp: CMTime(value: CMTimeValue(audioFrame), timescale: CMTimeScale(clipSampleRate)), decodeTimeStamp: .invalid)
+                    var sampleSize = 4
+                    var sample: CMSampleBuffer?
+                    CMSampleBufferCreateReady(allocator: nil, dataBuffer: block, formatDescription: format, sampleCount: frames, sampleTimingEntryCount: 1, sampleTimingArray: &timing, sampleSizeEntryCount: 1, sampleSizeArray: &sampleSize, sampleBufferOut: &sample)
+                    if let sample = sample, audioInput.append(sample) { audioFrame += frames; continue }
+                }
+                audioDone = true; audioInput.markAsFinished(); group.leave()
+            }
+        }
+        try require(group.wait(timeout: .now() + 30) == .success, "Truncation clip writing stalled")
+        let finished = DispatchSemaphore(value: 0)
+        writer.finishWriting { finished.signal() }
+        try require(finished.wait(timeout: .now() + 30) == .success && writer.status == .completed, "Finish truncation clip: \(String(describing: writer.error))")
+        try require(frame == Int(seconds * 30), "Truncation clip: wrote \(frame) frames")
+    }
+    let data = try Data(contentsOf: full)
+    let url = directory.appendingPathComponent("truncated-\(Int(fraction * 1000)).mp4")
+    try data.prefix(Int(Double(data.count) * fraction)).write(to: url)
+    return AVURLAsset(url: url)
+}
+
+func nearEndExport(_ source: AVAsset, tolerance: TimeInterval, excludedOSStatus: Set<Int> = []) throws -> (NextLevelSessionExporter, Result<AVAssetExportSession.Status, Error>) {
+    // Mirrors the app: a composition with the video track and the audio track.
+    let composition = AVMutableComposition()
+    let video = source.tracks(withMediaType: .video)[0]
+    try composition.addMutableTrack(withMediaType: .video, preferredTrackID: kCMPersistentTrackID_Invalid)!.insertTimeRange(video.timeRange, of: video, at: .zero)
+    if let audio = source.tracks(withMediaType: .audio).first {
+        try composition.addMutableTrack(withMediaType: .audio, preferredTrackID: kCMPersistentTrackID_Invalid)!.insertTimeRange(CMTimeRange(start: .zero, duration: min(video.timeRange.duration, audio.timeRange.duration)), of: audio, at: .zero)
+    }
+    let exporter = NextLevelSessionExporter(withAsset: composition)
+    exporter.nearEndReaderFailureTolerance = tolerance
+    exporter.nearEndExcludedUnderlyingOSStatus = excludedOSStatus
+    exporter.outputURL = directory.appendingPathComponent("near-end-\(UUID().uuidString).mp4")
+    exporter.outputFileType = .mp4
+    exporter.videoOutputConfiguration = [AVVideoCodecKey: AVVideoCodecType.h264, AVVideoWidthKey: Int(size.width), AVVideoHeightKey: Int(size.height), AVVideoScalingModeKey: AVVideoScalingModeResizeAspectFill]
+    exporter.audioOutputConfiguration = [AVFormatIDKey: kAudioFormatMPEG4AAC, AVEncoderBitRateKey: NSNumber(integerLiteral: 128000), AVNumberOfChannelsKey: NSNumber(integerLiteral: 2), AVSampleRateKey: NSNumber(value: Float(44100))]
+    var result: Result<AVAssetExportSession.Status, Error>?
+    var recoveryInHandler: NearEndRecovery?
+    exporter.export { result = $0; recoveryInHandler = exporter.nearEndRecovery }
+    try waitUntil("near-end export") { result != nil }
+    try require((recoveryInHandler == nil) == (exporter.nearEndRecovery == nil), "nearEndRecovery not set before the completion handler")
+    return (exporter, result!)
+}
+
+func checkNearEndReaderFailureRescue() throws {
+    try require(NextLevelSessionExporter().nearEndReaderFailureTolerance == 0, "Rescue is off by default")
+    let truncated = try truncatedClip(keeping: 0.95)
+
+    // Off (the default for other apps): the reader failure is reported as before.
+    let (off, offResult) = try nearEndExport(truncated, tolerance: 0)
+    let offError = try failure(offResult) as NSError
+    try require(off.failureSource == "reader" && off.nearEndRecovery == nil && !off.nearEndRecoveryFailed, "Tolerance 0: source \(off.failureSource ?? "nil"), recovery \(String(describing: off.nearEndRecovery))")
+    try require(!FileManager.default.fileExists(atPath: off.outputURL!.path), "Tolerance 0 left a partial file")
+    let offLast = off.lastWrittenVideoTime ?? 0
+    try require(off.exportDuration - offLast > 0.1 && off.exportDuration - offLast <= 2.5 && offLast >= 2, "Fixture must fail near the end: last video \(offLast) of \(off.exportDuration)")
+    print("PASS truncated mp4, tolerance 0: \(offError.domain) \(offError.code) at \(String(format: "%.2f", offLast)) of \(String(format: "%.2f", off.exportDuration)) s")
+
+    // On: success, with the rescue recorded and a playable, slightly shorter file.
+    let (on, onResult) = try nearEndExport(truncated, tolerance: 2.5)
+    let status = try onResult.get()
+    try require(status == .completed && on.failureSource == nil && !on.nearEndRecoveryFailed, "Tolerance 2.5: status \(status.rawValue), source \(on.failureSource ?? "nil")")
+    guard let recovery = on.nearEndRecovery else { throw NSError(domain: "NearEndTests", code: 1, userInfo: [NSLocalizedDescriptionKey: "Rescued export has no nearEndRecovery"]) }
+    try require(recovery.readerErrorDomain == offError.domain && recovery.readerErrorCode == offError.code, "Recovery error \(recovery.readerErrorDomain) \(recovery.readerErrorCode)")
+    // secondsMissing runs from the end of the last kept frame (up to one frame less than duration - lastVideoTime)
+    let ptsGap = recovery.duration - recovery.lastVideoTime
+    try require(recovery.secondsMissing <= ptsGap && ptsGap - recovery.secondsMissing < 0.1 && recovery.secondsMissing > 0.1 && recovery.secondsMissing <= 2.5, "secondsMissing \(recovery.secondsMissing)")
+    try require(recovery.lastAudioTime != nil, "Recovery lost the last audio time")
+    let saved = AVURLAsset(url: on.outputURL!)
+    let times = try sampleTimes(saved) // throws unless the whole output reads back
+    try require(!times.isEmpty && abs(times.last!.seconds - recovery.lastVideoTime) < 0.1, "Output last frame \(times.last?.seconds ?? -1), last written \(recovery.lastVideoTime)")
+    try require(abs(saved.duration.seconds - recovery.lastVideoTime) < 0.2, "Output duration \(saved.duration.seconds), last written \(recovery.lastVideoTime)")
+    try require(saved.tracks(withMediaType: .audio).count == 1, "Rescued output lost its audio")
+    try require(abs((recovery.duration - recovery.secondsMissing) - saved.duration.seconds) < 0.1, "Reported missing \(recovery.secondsMissing) s, but the output is \(saved.duration.seconds) of \(recovery.duration) s")
+    print("PASS truncated mp4, tolerance 2.5: rescued, \(String(format: "%.2f", recovery.secondsMissing)) s missing (\(recovery.readerErrorDomain) \(recovery.readerErrorCode) / \(recovery.underlyingCode.map(String.init) ?? "-")), output \(times.count) frames, \(String(format: "%.2f", saved.duration.seconds)) s")
+
+    // The caller excluded this underlying OSStatus: not rescued, reported as before.
+    if let offUnderlying = offError.userInfo[NSUnderlyingErrorKey] as? NSError, offUnderlying.domain == NSOSStatusErrorDomain {
+        let (excluded, excludedResult) = try nearEndExport(truncated, tolerance: 2.5, excludedOSStatus: [offUnderlying.code])
+        _ = try failure(excludedResult)
+        try require(excluded.failureSource == "reader" && excluded.nearEndRecovery == nil && !excluded.nearEndRecoveryFailed, "Excluded OSStatus \(offUnderlying.code) was rescued")
+        let (other, otherResult) = try nearEndExport(truncated, tolerance: 2.5, excludedOSStatus: [offUnderlying.code + 1])
+        try require((try? otherResult.get()) == .completed && other.nearEndRecovery != nil, "A different excluded OSStatus blocked the rescue")
+        print("PASS truncated mp4, excluded OSStatus \(offUnderlying.code): not rescued; other codes still rescued")
+    } else {
+        throw NSError(domain: "NearEndTests", code: 2, userInfo: [NSLocalizedDescriptionKey: "Fixture reader error has no underlying OSStatus"])
+    }
+
+    // Far from the end: still a reader failure, no rescue attempted.
+    let (far, farResult) = try nearEndExport(try truncatedClip(keeping: 0.5), tolerance: 2.5)
+    _ = try failure(farResult)
+    try require(far.failureSource == "reader" && far.nearEndRecovery == nil && !far.nearEndRecoveryFailed, "Mid-file failure was rescued")
+    try require(!FileManager.default.fileExists(atPath: far.outputURL!.path), "Mid-file failure left a partial file")
+    print("PASS truncated mp4 at 50%, tolerance 2.5: reader failure at \(String(format: "%.2f", far.lastWrittenVideoTime ?? -1)) s is not rescued")
+
+    // An intact clip is unaffected by the setting.
+    let intact = AVURLAsset(url: directory.appendingPathComponent("truncate-source.mp4"))
+    let (whole, wholeResult) = try nearEndExport(intact, tolerance: 2.5)
+    let wholeStatus = try wholeResult.get()
+    try require(wholeStatus == .completed && whole.nearEndRecovery == nil && whole.failureSource == nil, "Intact clip with tolerance 2.5")
+    print("PASS intact mp4, tolerance 2.5: success, no recovery")
+}
+
 do {
     if ProcessInfo.processInfo.environment["EXPORTER_TESTS"] != "timing" {
         try checkFailureErrorTruthTable()
         try checkMultichannelAudioExportsAsStereo()
         try checkDiagnostics()
+        try checkNearEndReaderFailureRescue()
         print("All failure reporting and audio format checks passed.")
     }
 } catch {

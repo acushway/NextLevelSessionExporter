@@ -61,6 +61,20 @@ The multichannel failure only reproduces with iOS encoders; macOS accepts the
 wider PCM. Run the suite inside a booted iOS simulator to guard it:
 `SIMULATOR_UDID=<udid> bash Tests/Regression/run.sh`.
 
+## Near-end reader failure rescue (2.1.0)
+
+These run with the lifecycle checks. A 10 s h264 + silent AAC mp4 is written with the moov
+atom first and then cut to 95% of its bytes, so the reader fails with -11880 / -12551
+close to the end.
+
+- Tolerance 0 (the default): the reader failure is reported as before, with no output file.
+- Tolerance 2.5: `.completed`, `nearEndRecovery` set with the reader error and the seconds
+  missing, and an output that reads back fully and ends at the last written video frame.
+- The same file cut to 50%: still a reader failure; it is too far from the end.
+- The intact file with tolerance 2.5: success, `nearEndRecovery` nil.
+
+On 2026-11-28 all 40 checks passed on macOS and in an iOS 27.2 simulator.
+
 ## Latest local validation
 
 On 2026-09-07 with Xcode 26.6, all 30 cases passed: 22 timing/content cases and
